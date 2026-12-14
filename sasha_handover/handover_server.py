@@ -20,6 +20,7 @@ from sensor_msgs.msg import JointState
 from std_srvs.srv import Empty
 from tmc_manipulation_msgs.srv import SafeJointChange
 from rclpy.qos import qos_profile_sensor_data
+import numpy as np
 
 from grasping_pipeline_msgs.action import Handover
 
@@ -48,9 +49,13 @@ class HandoverServer(Node):
         self._force_data_y = 0.0
         self._force_data_z = 0.0
 
-        self.force_thresh = 0.2
         self.position_reached = False
         self.finished = False
+
+        self.baseline = None            # np.array([fx, fy, fz])
+        self.collecting = False
+        self.baseline_samples = []
+        self.force_thresh = 4.5         # now a *delta* threshold, tune this
 
         #Robot initialization
         self.robot = Robot()
@@ -87,6 +92,21 @@ class HandoverServer(Node):
             raise RuntimeError('force torque sensor not received')
         
         self.get_logger().info("Handover server started")
+
+
+    def capture_baseline(self, duration=1.0):
+        self.baseline_samples = []
+        self.collecting = True
+        end = time.time() + duration
+        while rclpy.ok() and time.time() < end:
+            rclpy.spin_once(self, timeout_sec=0.05)
+        self.collecting = False
+        if self.baseline_samples:
+            self.baseline = np.mean(self.baseline_samples, axis=0)
+            self.get_logger().info(f"Force baseline: {self.baseline}")
+        else:
+            self.baseline = None
+            self.get_logger().warn("No force samples received for baseline")
 
     async def execute(self, goal_handle):
         self.get_logger().info('Received a new goal.')
@@ -137,6 +157,8 @@ class HandoverServer(Node):
                     'Failed to call joint control service.'
                 )
                 self.position_reached = False
+
+        self.capture_baseline(1.0)
             
         if len(object_name) > 0:
 
@@ -160,15 +182,32 @@ class HandoverServer(Node):
     def reset_offset(self):
         self.readjust_offset()
 
+
     def __ft_sensor_cb(self, data):
-        self._force_data_x = data.wrench.force.x
-        self._force_data_y = data.wrench.force.y
-        self._force_data_z = data.wrench.force.z        
-        if (abs(self._force_data_x) > self.force_thresh or abs(self._force_data_y) > self.force_thresh or abs(self._force_data_z) > self.force_thresh) \
-            and self.position_reached and not self.finished:
-            self.get_logger().info(f"Force data: x={self._force_data_x}, y={self._force_data_y}, z={self._force_data_z}")
+        f = np.array([data.wrench.force.x, data.wrench.force.y, data.wrench.force.z])
+        self._force_data_x, self._force_data_y, self._force_data_z = f
+
+        if self.collecting:
+            self.baseline_samples.append(f)
+            return
+
+        if self.baseline is None or not self.position_reached or self.finished:
+            return
+
+        delta = np.linalg.norm(f - self.baseline)
+        if delta > self.force_thresh:
+            self.get_logger().info(f"Force delta: {delta:.2f} N")
             self.gripper.command(1.0)
             self.finished = True
+    # def __ft_sensor_cb(self, data):
+    #     self._force_data_x = data.wrench.force.x
+    #     self._force_data_y = data.wrench.force.y
+    #     self._force_data_z = data.wrench.force.z        
+    #     if (abs(self._force_data_x) > self.force_thresh or abs(self._force_data_y) > self.force_thresh or abs(self._force_data_z) > self.force_thresh) \
+    #         and self.position_reached and not self.finished:
+    #         self.get_logger().info(f"Force data: x={self._force_data_x}, y={self._force_data_y}, z={self._force_data_z}")
+    #         self.gripper.command(1.0)
+    #         self.finished = True
     
         
 def main():
